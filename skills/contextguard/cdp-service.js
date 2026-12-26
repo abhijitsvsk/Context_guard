@@ -4,30 +4,117 @@ const path = require('path');
 const os = require('os');
 const { exec } = require('child_process');
 const engine = require('./engine.js');
-const handoff = require('./handoff.js');
+const sessionWatcher = require('./session-watcher.js');
+const modelRegistry = require('./model-registry.js');
 
-const LOG_FILE = path.join(__dirname, 'data', 'cdp_service.log');
+const LOG_FILE = path.join(engine.CONFIG_DIR || path.join(__dirname, 'data'), 'cdp_service.log');
+const LOCK_FILE = path.join(engine.CONFIG_DIR || path.join(__dirname, 'data'), 'cdp_service.pid');
 
 function log(msg) {
   const line = `[${new Date().toISOString()}] ${msg}\n`;
   try {
     const dataDir = path.dirname(LOG_FILE);
     if (!fs.existsSync(dataDir)) fs.mkdirSync(dataDir, { recursive: true });
+    if (fs.existsSync(LOG_FILE)) {
+      const stats = fs.statSync(LOG_FILE);
+      if (stats.size > 2 * 1024 * 1024) {
+        try {
+          const content = fs.readFileSync(LOG_FILE, 'utf8');
+          const lines = content.split('\n');
+          fs.writeFileSync(LOG_FILE, lines.slice(-500).join('\n') + '\n', 'utf8');
+        } catch (e) {
+          fs.writeFileSync(LOG_FILE, '', 'utf8');
+        }
+      }
+    }
     fs.appendFileSync(LOG_FILE, line, 'utf8');
   } catch (e) {}
-  console.log(msg);
+  try {
+    process.stdout.write(msg + '\n');
+  } catch (e) {}
+}
+
+function isProcessAlive(pid) {
+  const num = Number(pid);
+  if (!Number.isInteger(num) || num <= 0) return false;
+  try {
+    process.kill(num, 0);
+    return true;
+  } catch (err) {
+    // EPERM means the process exists but belongs to another user/context
+    return Boolean(err && err.code === 'EPERM');
+  }
+}
+
+function acquireLock(lockPath = LOCK_FILE, pid = process.pid) {
+  const dir = path.dirname(lockPath);
+  if (!fs.existsSync(dir)) fs.mkdirSync(dir, { recursive: true });
+
+  for (let attempt = 0; attempt < 2; attempt++) {
+    try {
+      const fd = fs.openSync(lockPath, 'wx');
+      try {
+        fs.writeSync(fd, `${pid}\n`, 0, 'utf8');
+      } finally {
+        fs.closeSync(fd);
+      }
+      return true;
+    } catch (err) {
+      if (!err || err.code !== 'EEXIST') {
+        return false;
+      }
+      try {
+        const raw = fs.readFileSync(lockPath, 'utf8').trim();
+        const existingPid = Number(raw);
+        if (existingPid === pid) return true;
+        if (isProcessAlive(existingPid)) {
+          return false;
+        }
+        // Stale or corrupt lockfile: remove and retry atomic creation once
+        fs.unlinkSync(lockPath);
+      } catch (readErr) {
+        if (readErr && readErr.code === 'ENOENT') {
+          continue;
+        }
+        return false;
+      }
+    }
+  }
+  return false;
+}
+
+function releaseLock(lockPath = LOCK_FILE, pid = process.pid) {
+  try {
+    if (!fs.existsSync(lockPath)) return false;
+    const raw = fs.readFileSync(lockPath, 'utf8').trim();
+    if (Number(raw) === pid) {
+      fs.unlinkSync(lockPath);
+      return true;
+    }
+  } catch (e) {}
+  return false;
+}
+
+function formatPctLog(live) {
+  if (live.percentageUsed !== null && live.percentageUsed !== undefined) {
+    return `${live.percentageUsed}%`;
+  }
+  if (live.isEncrypted) return 'ENCRYPTED';
+  if (live.level === 'UNKNOWN_LIMIT' || live.level === 'UNKNOWN') return 'UNKNOWN LIMIT';
+  return 'NO DATA';
 }
 
 process.on('uncaughtException', (err) => {
+  if (err && (err.code === 'EPIPE' || (err.message && err.message.includes('EPIPE')))) return;
   log(`[CDP Service] UNCAUGHT EXCEPTION: ${err.stack || err}`);
 });
 
 process.on('unhandledRejection', (reason) => {
-  log(`[CDP Service] UNHANDLED REJECTION: ${reason.stack || reason}`);
+  log(`[CDP Service] UNHANDLED REJECTION: ${reason && reason.stack ? reason.stack : reason}`);
 });
 
 class ContextGuardCDPService {
-  constructor() {
+  constructor(opts = {}) {
     this.mode = 'DISCOVERING';
     this.currentChatId = null;
     this.ws = null;
@@ -35,11 +122,34 @@ class ContextGuardCDPService {
     this.wsUrl = null;
     this.reconnectTimer = null;
     this.keepAliveInterval = null;
+    this.livePollInterval = null;
+    this.modelSyncInterval = null;
+    this.lockWaitInterval = null;
+    this.lastStatSig = null;
+    this.lastUiSessionTouch = 0;
     this.pendingRetryTimers = [];
+    this.discoveryLogged = false;
+    this.hasLock = false;
+    this.lockPath = opts.lockPath || LOCK_FILE;
+    this.signalHandlersRegistered = false;
+  }
+
+  registerExitHandlers() {
+    if (this.signalHandlersRegistered) return;
+    this.signalHandlersRegistered = true;
+    const cleanup = () => {
+      if (this.hasLock) {
+        releaseLock(this.lockPath, process.pid);
+        this.hasLock = false;
+      }
+    };
+    process.on('exit', cleanup);
+    process.on('SIGINT', () => { cleanup(); process.exit(0); });
+    process.on('SIGTERM', () => { cleanup(); process.exit(0); });
   }
 
   async discoverCDPPort() {
-    const priorityPorts = [this.cdpPort, 60152, 50270, 61009, 9222, 9229].filter(Boolean);
+    const priorityPorts = [this.cdpPort, 50270, 60152, 61009, 9229, 9222].filter(Boolean);
     for (const port of priorityPorts) {
       const target = await this.checkPortForAntigravity(port);
       if (target) return target;
@@ -62,7 +172,13 @@ class ContextGuardCDPService {
     try {
       const data = await this.httpGet(`http://127.0.0.1:${port}/json/list`, 800);
       const targets = JSON.parse(data);
-      const pageTarget = targets.find(t => t.type === 'page' && t.webSocketDebuggerUrl && (t.url.includes('/c/') || (t.title && (t.title.includes('Antigravity') || t.title.includes('ContextGuard')))));
+      const pageTarget = targets.find((t) =>
+        t.type === 'page' &&
+        t.webSocketDebuggerUrl &&
+        !t.url.includes('BatteryWidget') &&
+        !t.url.includes('EBWebView') &&
+        (t.url.includes('/c/') || t.url.includes('127.0.0.1') || (t.title && (t.title.includes('Antigravity') || t.title.includes('ContextGuard'))))
+      );
       if (pageTarget) {
         this.cdpPort = port;
         return { port, wsUrl: pageTarget.webSocketDebuggerUrl, url: pageTarget.url };
@@ -79,7 +195,7 @@ class ContextGuardCDPService {
         try {
           let ports = JSON.parse(stdout.trim());
           if (typeof ports === 'number') ports = [ports];
-          resolve(ports);
+          resolve(Array.isArray(ports) ? ports : []);
         } catch (e) {
           resolve([]);
         }
@@ -91,7 +207,7 @@ class ContextGuardCDPService {
     return new Promise((resolve, reject) => {
       const req = http.get(url, { timeout: timeoutMs }, (res) => {
         let body = '';
-        res.on('data', chunk => body += chunk);
+        res.on('data', (chunk) => body += chunk);
         res.on('end', () => resolve(body));
       });
       req.on('error', reject);
@@ -99,24 +215,121 @@ class ContextGuardCDPService {
     });
   }
 
-  async start() {
-    log(`[CDP Service] Starting persistent ContextGuard service (PID: ${process.pid})...`);
-    
+  scheduleReconnect(delayMs) {
+    if (this.reconnectTimer) {
+      clearTimeout(this.reconnectTimer);
+      this.reconnectTimer = null;
+    }
+    this.reconnectTimer = setTimeout(() => {
+      this.reconnectTimer = null;
+      if (this.mode !== 'CDP_ACTIVE') {
+        this.tryConnect();
+      }
+    }, delayMs);
+  }
+
+  closeCurrentSocket() {
+    if (!this.ws) return;
+    const old = this.ws;
+    this.ws = null;
     try {
-      const myPid = process.pid;
-      const cmd = `powershell -NoProfile -Command "Get-CimInstance Win32_Process -Filter \\"Name = 'node.exe'\\" | Where-Object { $_.CommandLine -like '*cdp-service.js*' -and $_.ProcessId -ne ${myPid} } | ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }"`;
-      exec(cmd, () => {});
+      old.onopen = null;
+      old.onerror = null;
+      old.onclose = null;
+      old.onmessage = null;
+      if (old.readyState === WebSocket.OPEN || old.readyState === WebSocket.CONNECTING) {
+        old.close();
+      }
     } catch (e) {}
+  }
+
+  async start() {
+    this.registerExitHandlers();
 
     if (!this.keepAliveInterval) {
       this.keepAliveInterval = setInterval(() => {}, 30000);
     }
 
+    if (!acquireLock(this.lockPath, process.pid)) {
+      log(`[CDP Service] Another live instance holds lock (${this.lockPath}); parking PID ${process.pid} to avoid restart loop.`);
+      if (!this.lockWaitInterval) {
+        this.lockWaitInterval = setInterval(() => {
+          if (acquireLock(this.lockPath, process.pid)) {
+            clearInterval(this.lockWaitInterval);
+            this.lockWaitInterval = null;
+            this.hasLock = true;
+            this.beginActiveService();
+          }
+        }, 10000);
+      }
+      return;
+    }
+
+    this.hasLock = true;
+    await this.beginActiveService();
+  }
+
+  async beginActiveService() {
+    log(`[CDP Service] Starting persistent ContextGuard service (PID: ${process.pid})...`);
+
+    if (!this.livePollInterval) {
+      this.livePollInterval = setInterval(() => this.pollActiveTranscript(), 2000);
+    }
+
+    // Background model registry sync (non-blocking; runs if cache > 24h old and every 24h)
+    this.triggerModelSyncIfNeeded({ reason: 'startup' });
+    if (!this.modelSyncInterval) {
+      this.modelSyncInterval = setInterval(() => {
+        this.triggerModelSyncIfNeeded({ reason: 'scheduled' });
+      }, modelRegistry.DEFAULT_SYNC_INTERVAL_MS);
+    }
+
     await this.tryConnect();
   }
 
+  triggerModelSyncIfNeeded(opts = {}) {
+    if (!opts.missingModel && !modelRegistry.isCacheStale()) return;
+    modelRegistry.syncModelRegistry({ missingModel: opts.missingModel }).then((res) => {
+      if (res && res.ok && res.updated) {
+        log(`[CDP Service] Model registry synced (${res.modelCount} models via ${(res.sources || []).join(', ')}).`);
+        // Force refresh active badge if a newly discovered model just resolved
+        if (this.mode === 'CDP_ACTIVE' && this.currentChatId && this.currentChatId !== 'active_session') {
+          this.lastStatSig = null;
+          this.pollActiveTranscript();
+        }
+      }
+    }).catch(() => {});
+  }
+
+  pollActiveTranscript() {
+    if (this.mode !== 'CDP_ACTIVE' || !this.currentChatId || this.currentChatId === 'active_session') return;
+    try {
+      const now = Date.now();
+      if (now - this.lastUiSessionTouch > 60000) {
+        engine.setActiveUISession(this.currentChatId);
+        this.lastUiSessionTouch = now;
+      }
+      const brainDir = path.join(os.homedir(), '.gemini', 'antigravity', 'brain', this.currentChatId);
+      const resolved = engine.resolveTranscriptFile(brainDir);
+      if (!resolved) return;
+      const stats = fs.statSync(resolved.path);
+      const sig = `${this.currentChatId}:${resolved.path}:${stats.size}:${stats.mtimeMs}`;
+      if (sig !== this.lastStatSig) {
+        this.lastStatSig = sig;
+        const live = engine.updateChatState(this.currentChatId, null, { transcriptPath: resolved.path });
+        if (live.isUnknownLimit && live.modelName && live.modelName !== 'unknown') {
+          this.triggerModelSyncIfNeeded({ missingModel: live.modelName });
+        }
+        this.updateDOMBadge(live);
+      }
+    } catch (e) {}
+  }
+
   async tryConnect() {
-    log('[CDP Service] Discovering Antigravity CDP debug port...');
+    if (!this.discoveryLogged) {
+      log('[CDP Service] Discovering Antigravity CDP debug port...');
+      this.discoveryLogged = true;
+    }
     const target = await this.discoverCDPPort();
 
     if (target) {
@@ -125,58 +338,72 @@ class ContextGuardCDPService {
       const connected = await this.connectWebSocket(target.wsUrl);
       if (connected) {
         this.mode = 'CDP_ACTIVE';
-        log('[CDP Service] Active Mode: CDP_ACTIVE with in-DOM overlay and expandable handoff');
+        this.discoveryLogged = false;
+        log('[CDP Service] Active Mode: CDP_ACTIVE with live polling & model registry');
         this.syncCurrentState(target.url);
         return;
       }
     }
 
-    if (!this.reconnectTimer) {
-      this.reconnectTimer = setTimeout(() => {
-        this.reconnectTimer = null;
-        if (this.mode !== 'CDP_ACTIVE') {
-          log('[CDP Service] Retrying CDP connection...');
-          this.tryConnect();
-        }
-      }, 5000);
-    }
+    this.scheduleReconnect(15000);
   }
 
   connectWebSocket(wsUrl) {
+    this.closeCurrentSocket();
     return new Promise((resolve) => {
+      let settled = false;
+      const done = (val) => {
+        if (!settled) {
+          settled = true;
+          resolve(val);
+        }
+      };
+
       try {
-        this.ws = new WebSocket(wsUrl);
-        
+        const socket = new WebSocket(wsUrl);
+        this.ws = socket;
+
         const timeout = setTimeout(() => {
-          if (this.ws.readyState !== WebSocket.OPEN) {
-            try { this.ws.close(); } catch(e) {}
-            resolve(false);
+          if (socket.readyState !== WebSocket.OPEN) {
+            if (this.ws === socket) this.closeCurrentSocket();
+            done(false);
           }
         }, 2500);
 
-        this.ws.onopen = () => {
+        socket.onopen = () => {
           clearTimeout(timeout);
+          if (this.ws !== socket) {
+            try { socket.close(); } catch (e) {}
+            return done(false);
+          }
           log('[CDP Service] WebSocket connected successfully.');
-          this.setupCDPListeners();
+          this.setupCDPListeners(socket);
           this.sendCDP('Page.enable');
           this.sendCDP('Runtime.enable');
-          this.sendCDP('Runtime.addBinding', { name: 'contextGuardTriggerHandoff' });
-          resolve(true);
+          this.sendCDP('Runtime.addBinding', { name: 'contextGuardTriggerRefresh' });
+          done(true);
         };
 
-        this.ws.onerror = (err) => {
+        socket.onerror = (err) => {
           clearTimeout(timeout);
-          log(`[CDP Service] WebSocket error: ${err.message || 'Connection Error'}`);
-          resolve(false);
+          if (this.ws === socket) {
+            log(`[CDP Service] WebSocket error: ${(err && err.message) || 'Connection Error'}`);
+          }
+          done(false);
         };
 
-        this.ws.onclose = () => {
+        socket.onclose = () => {
+          clearTimeout(timeout);
+          if (this.ws !== socket) return;
+          this.ws = null;
           log('[CDP Service] WebSocket closed.');
           this.mode = 'DISCOVERING';
-          setTimeout(() => this.tryConnect(), 4000);
+          this.discoveryLogged = false;
+          this.scheduleReconnect(4000);
+          done(false);
         };
       } catch (e) {
-        resolve(false);
+        done(false);
       }
     });
   }
@@ -199,10 +426,11 @@ class ContextGuardCDPService {
     }
   }
 
-  setupCDPListeners() {
-    if (!this.ws) return;
+  setupCDPListeners(socket) {
+    const targetSocket = socket || this.ws;
+    if (!targetSocket) return;
 
-    this.ws.onmessage = (event) => {
+    targetSocket.onmessage = (event) => {
       try {
         const msg = JSON.parse(event.data);
         const method = msg.method || '';
@@ -215,57 +443,63 @@ class ContextGuardCDPService {
           const url = params.url || '';
           log(`[CDP Event] Page.navigatedWithinDocument -> SPA Route Changed: ${url}`);
           this.syncCurrentState(url);
-        } else if (method === 'Runtime.bindingCalled' && params.name === 'contextGuardTriggerHandoff') {
-          log(`[CDP Service] Handoff button clicked in DOM overlay for session: ${params.payload || this.currentChatId}`);
-          this.handleHandoffTrigger(params.payload || this.currentChatId);
+        } else if (method === 'Runtime.bindingCalled' && params.name === 'contextGuardTriggerRefresh') {
+          log(`[CDP Service] Refresh button clicked in DOM overlay for session: ${params.payload || this.currentChatId}`);
+          this.handleRefreshTrigger(params.payload || this.currentChatId);
         }
       } catch (e) {}
     };
   }
 
-  handleHandoffTrigger(chatId) {
+  handleRefreshTrigger(chatId) {
     try {
-      const cid = chatId || this.currentChatId || process.env.ANTIGRAVITY_CONVERSATION_ID;
-      if (!cid) return;
-      const brainDir = path.join(os.homedir(), '.gemini', 'antigravity', 'brain', cid);
-      const transcriptPath = path.join(brainDir, '.system_generated', 'logs', 'transcript.jsonl');
-      const handoffMd = handoff.generateTranscriptHandoff(transcriptPath, cid, process.cwd());
-      
-      if (fs.existsSync(brainDir)) {
-        const handoffPath = path.join(brainDir, 'context_guard_handoff.md');
-        fs.writeFileSync(handoffPath, handoffMd, 'utf8');
-        log(`[CDP Service] Generated handoff successfully at: ${handoffPath}`);
+      let cid = chatId || this.currentChatId || process.env.ANTIGRAVITY_CONVERSATION_ID;
+      let transcriptPath = null;
+      if (!cid || cid === 'active_session') {
+        const active = sessionWatcher.findActiveConversation();
+        if (active && active.conversationId) {
+          cid = active.conversationId;
+          transcriptPath = active.transcriptPath;
+        } else {
+          cid = 'active_session';
+        }
+      } else {
+        const brainDir = path.join(os.homedir(), '.gemini', 'antigravity', 'brain', cid);
+        const resolved = engine.resolveTranscriptFile(brainDir);
+        if (resolved) transcriptPath = resolved.path;
       }
+      log(`[CDP Service] Manual refresh triggered from DOM overlay for session: ${cid}`);
+      engine.setActiveUISession(cid);
+      this.lastUiSessionTouch = Date.now();
+      const live = engine.updateChatState(cid, null, { transcriptPath });
+      if (live.isUnknownLimit && live.modelName && live.modelName !== 'unknown') {
+        this.triggerModelSyncIfNeeded({ missingModel: live.modelName });
+      }
+      this.updateDOMBadge(live);
 
-      const jsonStr = JSON.stringify(handoffMd);
       const feedbackJs = `
         (function() {
-          const btn = document.getElementById('contextguard-handoff-action-btn');
-          const content = ${jsonStr};
-          try {
-            if (navigator.clipboard && navigator.clipboard.writeText) {
-              navigator.clipboard.writeText(content).catch(function() {});
-            }
-          } catch(e) {}
+          const btn = document.getElementById('contextguard-refresh-action-btn');
           if (btn) {
-            btn.innerText = '✓ Copied & Saved handoff.md!';
+            btn.innerText = '✓ Refreshed!';
             btn.style.backgroundColor = '#0a2318';
             btn.style.borderColor = '#22C55E';
             btn.style.color = '#4ade80';
             setTimeout(function() {
               if (btn) {
-                btn.innerText = '📋 Generate Handoff';
+                btn.innerText = '🔄 Refresh Telemetry';
                 btn.style.backgroundColor = '#111111';
-                btn.style.borderColor = '#38BDF8';
-                btn.style.color = '#38BDF8';
+                btn.style.borderColor = '#22C55E';
+                btn.style.color = '#4ade80';
+                btn.style.opacity = '1';
               }
-            }, 3000);
+            }, 1500);
           }
         })()
       `;
       this.evalJS(feedbackJs);
     } catch (e) {
-      log(`[CDP Service] Error in handoff generation: ${e.message}`);
+      log(`[CDP Service] Error in refresh trigger: ${e.message}`);
     }
   }
 
@@ -277,20 +511,30 @@ class ContextGuardCDPService {
     }
 
     if (!chatId) {
-      chatId = process.env.ANTIGRAVITY_CONVERSATION_ID || 'active_session';
+      const active = sessionWatcher.findActiveConversation();
+      chatId = (active && active.conversationId) ? active.conversationId : (process.env.ANTIGRAVITY_CONVERSATION_ID || 'active_session');
     }
 
     if (this.pendingRetryTimers && this.pendingRetryTimers.length > 0) {
-      this.pendingRetryTimers.forEach(t => clearTimeout(t));
+      this.pendingRetryTimers.forEach((t) => clearTimeout(t));
     }
     this.pendingRetryTimers = [];
 
     this.currentChatId = chatId;
-    
-    let live = engine.updateChatState(chatId, process.cwd());
-    const pctLog = live.percentageUsed !== null ? live.percentageUsed + '%' : (live.level === 'UNKNOWN' ? 'ENCRYPTED' : 'NO DATA');
-    log(`[CDP Service] Fresh Telemetry updated for ${chatId.substring(0, 8)}... (${pctLog})`);
-    
+    engine.setActiveUISession(chatId);
+    this.lastUiSessionTouch = Date.now();
+
+    const brainDir = chatId && chatId !== 'active_session'
+      ? path.join(os.homedir(), '.gemini', 'antigravity', 'brain', chatId)
+      : null;
+    const resolved = brainDir ? engine.resolveTranscriptFile(brainDir) : null;
+    const live = engine.updateChatState(chatId, null, { transcriptPath: resolved ? resolved.path : null });
+    log(`[CDP Service] Fresh Telemetry updated for ${chatId.substring(0, 8)}... (${formatPctLog(live)})`);
+
+    if (live.isUnknownLimit && live.modelName && live.modelName !== 'unknown') {
+      this.triggerModelSyncIfNeeded({ missingModel: live.modelName });
+    }
+
     // Collapse badge on navigation
     this.evalJS(`
       (function() {
@@ -309,9 +553,9 @@ class ContextGuardCDPService {
       retryDelays.forEach((delayMs) => {
         const timer = setTimeout(() => {
           if (this.currentChatId === chatId) {
-            const delayedLive = engine.updateChatState(chatId, process.cwd());
+            const delayedLive = engine.updateChatState(chatId, null);
             if (delayedLive.precision !== 'no_data') {
-              log(`[CDP Service] Progressive Retry Resolved (${delayMs}ms) for ${chatId.substring(0, 8)}... -> Updated to ${delayedLive.percentageUsed}% (${delayedLive.precision})`);
+              log(`[CDP Service] Progressive Retry Resolved (${delayMs}ms) for ${chatId.substring(0, 8)}... -> Updated to ${formatPctLog(delayedLive)} (${delayedLive.precision})`);
               this.updateDOMBadge(delayedLive);
             }
           }
@@ -322,28 +566,55 @@ class ContextGuardCDPService {
   }
 
   injectDOMOverlay() {
-    const live = engine.getLiveState();
-    this.updateDOMBadge(live);
+    if (this.currentChatId && this.currentChatId !== 'active_session') {
+      const brainDir = path.join(os.homedir(), '.gemini', 'antigravity', 'brain', this.currentChatId);
+      const resolved = engine.resolveTranscriptFile(brainDir);
+      const live = engine.updateChatState(this.currentChatId, null, { transcriptPath: resolved ? resolved.path : null });
+      this.updateDOMBadge(live);
+    } else {
+      const active = sessionWatcher.findActiveConversation();
+      if (active && active.conversationId) {
+        this.currentChatId = active.conversationId;
+        engine.setActiveUISession(active.conversationId);
+        this.lastUiSessionTouch = Date.now();
+        const live = engine.updateChatState(active.conversationId, null, { transcriptPath: active.transcriptPath });
+        this.updateDOMBadge(live);
+      } else {
+        this.updateDOMBadge(engine.getLiveState());
+      }
+    }
   }
 
   updateDOMBadge(live) {
+    const isEnc = Boolean(live.isEncrypted || live.level === 'ENCRYPTED');
+    const isUnkLimit = Boolean(live.isUnknownLimit || live.level === 'UNKNOWN_LIMIT' || live.level === 'UNKNOWN');
     let textContent;
-    if (live.level === 'UNKNOWN') {
+
+    if (isEnc) {
+      textContent = `${live.badge}`;
+    } else if (isUnkLimit && live.tokensUsed !== null && live.tokensUsed !== undefined) {
+      textContent = `${live.tokensUsed.toLocaleString()} tok (${live.badge})`;
+    } else if (isUnkLimit) {
       textContent = `${live.badge}`;
     } else {
-      const isApprox = live.precision && (live.precision.includes('.pb') || live.precision.includes('Archive'));
+      const isApprox = Boolean(live.isEstimated) || (live.precision && (live.precision.includes('ESTIMATED') || live.precision.includes('.pb') || live.precision.includes('Archive')));
       const prefix = isApprox ? '~' : '';
-      const pctText = live.percentageUsed !== null ? `${prefix}${live.percentageUsed}%` : 'NO DATA';
+      const midTurnSuffix = live.isMidTurn ? ' ⏳' : '';
+      const pctText = (live.percentageUsed !== null && live.percentageUsed !== undefined) ? `${prefix}${live.percentageUsed}%${midTurnSuffix}` : 'NO DATA';
       textContent = `${pctText} (${live.badge})`;
     }
+
     const hexColor = live.hexColor || live.colorHex || '#22C55E';
     const chatId = this.currentChatId || live.conversationId || 'active_session';
     const precisionText = live.precision || 'Telemetry';
+    const modelBase = live.modelName || 'unknown';
+    const limitSourceText = live.modelLimitSource ? `limit: ${live.modelLimitSource}` : 'limit: unset';
+    const modelLine = `Model: ${modelBase} (${limitSourceText})`;
 
     const js = `
     (function() {
       let el = document.getElementById('contextguard-dom-badge');
-      if (el && (!el.querySelector('#contextguard-badge-header') || !el.__cg_draggable || el.__cg_theme !== 'doodle_black_v3')) {
+      if (el && (!el.querySelector('#contextguard-badge-header') || !el.__cg_draggable || el.__cg_theme !== 'doodle_black_v4')) {
         el.remove();
         el = null;
       }
@@ -352,7 +623,7 @@ class ContextGuardCDPService {
         el.id = 'contextguard-dom-badge';
         el.__isExpanded = false;
         el.__cg_draggable = true;
-        el.__cg_theme = 'doodle_black_v3';
+        el.__cg_theme = 'doodle_black_v4';
 
         el.style.position = 'fixed';
         el.style.zIndex = '999999';
@@ -368,7 +639,6 @@ class ContextGuardCDPService {
         el.style.overflow = 'hidden';
         el.style.transition = 'border-radius 0.15s ease';
 
-        // Restore saved position if present
         let savedPos = null;
         try {
           savedPos = JSON.parse(localStorage.getItem('contextguard_badge_pos') || 'null');
@@ -426,6 +696,7 @@ class ContextGuardCDPService {
         const metaRow = document.createElement('div');
         metaRow.style.display = 'flex';
         metaRow.style.justifyContent = 'space-between';
+        metaRow.style.gap = '12px';
         metaRow.style.fontSize = '11px';
         metaRow.style.color = '#A0A0A0';
         metaRow.style.fontFamily = "'Comic Neue', 'Chalkboard SE', 'Comic Sans MS', 'Segoe Print', cursive, sans-serif";
@@ -443,12 +714,21 @@ class ContextGuardCDPService {
         metaRow.appendChild(precLabel);
         panel.appendChild(metaRow);
 
+        const modelRow = document.createElement('div');
+        modelRow.id = 'contextguard-badge-model';
+        modelRow.style.fontSize = '11px';
+        modelRow.style.color = '#C0C0C0';
+        modelRow.style.fontWeight = 'normal';
+        modelRow.style.letterSpacing = '0.3px';
+        modelRow.style.fontFamily = "'Comic Neue', 'Chalkboard SE', 'Comic Sans MS', 'Segoe Print', cursive, sans-serif";
+        panel.appendChild(modelRow);
+
         const btn = document.createElement('button');
-        btn.id = 'contextguard-handoff-action-btn';
+        btn.id = 'contextguard-refresh-action-btn';
         btn.style.setProperty('-webkit-app-region', 'no-drag', 'important');
         btn.style.background = '#111111';
-        btn.style.border = '1.5px dashed #38BDF8';
-        btn.style.color = '#38BDF8';
+        btn.style.border = '1.5px dashed #22C55E';
+        btn.style.color = '#4ade80';
         btn.style.borderRadius = '8px';
         btn.style.padding = '6px 14px';
         btn.style.fontSize = '12px';
@@ -462,14 +742,13 @@ class ContextGuardCDPService {
         btn.style.gap = '6px';
         btn.style.boxShadow = '0 2px 8px rgba(0, 0, 0, 0.7)';
         btn.style.transition = 'all 0.2s ease';
-        btn.innerText = '📋 Generate Handoff';
+        btn.innerText = '🔄 Refresh Telemetry';
         panel.appendChild(btn);
 
         el.appendChild(header);
         el.appendChild(panel);
         document.body.appendChild(el);
 
-        // Draggable mechanics
         let isDragging = false;
         let hasMoved = false;
         let startX = 0, startY = 0;
@@ -537,19 +816,16 @@ class ContextGuardCDPService {
           updateView();
         });
 
-        panel.addEventListener('mousedown', function(e) {
-          e.stopPropagation();
-        });
-
-        panel.addEventListener('click', function(e) {
-          e.stopPropagation();
-        });
+        panel.addEventListener('mousedown', function(e) { e.stopPropagation(); });
+        panel.addEventListener('click', function(e) { e.stopPropagation(); });
 
         btn.addEventListener('click', function(e) {
           e.stopPropagation();
           const cid = el.getAttribute('data-chat-id') || '';
-          if (window.contextGuardTriggerHandoff) {
-            window.contextGuardTriggerHandoff(cid);
+          btn.innerText = '⏳ Refreshing...';
+          btn.style.opacity = '0.7';
+          if (window.contextGuardTriggerRefresh) {
+            window.contextGuardTriggerRefresh(cid);
           }
         });
       }
@@ -561,22 +837,25 @@ class ContextGuardCDPService {
         el.style.left = 'auto';
       }
 
-      el.setAttribute('data-chat-id', '${chatId}');
-      el.style.borderColor = '${hexColor}';
-      el.style.color = '${hexColor}';
-      el.style.border = '2px dashed ${hexColor}';
+      el.setAttribute('data-chat-id', ${JSON.stringify(String(chatId))});
+      el.style.borderColor = ${JSON.stringify(String(hexColor))};
+      el.style.color = ${JSON.stringify(String(hexColor))};
+      el.style.border = ${JSON.stringify('2px dashed ' + String(hexColor))};
 
       const titleEl = document.getElementById('contextguard-badge-title');
       if (titleEl) {
-        titleEl.innerText = '♡ ContextGuard: ${textContent}';
-        titleEl.style.color = '${hexColor}';
+        titleEl.innerText = ${JSON.stringify('♡ ContextGuard: ' + String(textContent))};
+        titleEl.style.color = ${JSON.stringify(String(hexColor))};
       }
 
       const sessionEl = document.getElementById('contextguard-badge-session');
-      if (sessionEl) sessionEl.innerText = 'Session: ${chatId.substring(0, 10)}...';
+      if (sessionEl) sessionEl.innerText = ${JSON.stringify('Session: ' + String(chatId).substring(0, 10) + '...')};
 
       const precEl = document.getElementById('contextguard-badge-prec');
-      if (precEl) precEl.innerText = '${precisionText}';
+      if (precEl) precEl.innerText = ${JSON.stringify(String(precisionText))};
+
+      const modelEl = document.getElementById('contextguard-badge-model');
+      if (modelEl) modelEl.innerText = ${JSON.stringify(String(modelLine))};
 
       function updateView() {
         const b = document.getElementById('contextguard-dom-badge');
@@ -629,4 +908,8 @@ if (require.main === module) {
   service.start();
 }
 
+ContextGuardCDPService.acquireLock = acquireLock;
+ContextGuardCDPService.releaseLock = releaseLock;
+ContextGuardCDPService.isProcessAlive = isProcessAlive;
+ContextGuardCDPService.formatPctLog = formatPctLog;
 module.exports = ContextGuardCDPService;

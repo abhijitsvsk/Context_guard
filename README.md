@@ -6,12 +6,29 @@ ContextGuard tracks token usage across Antigravity sessions in real time, displa
 
 ---
 
+## ⚡ Quick Install (1 Line)
+
+**Windows (PowerShell):**
+```powershell
+irm https://raw.githubusercontent.com/abhijitsvsk/Context_guard/main/install.ps1 | iex
+```
+
+This single command will:
+- Clone (or safely fast-forward update) the plugin into `~/.gemini/config/plugins/contextguard` without deleting local data
+- Enable the plugin and plugin-native sidecar (`contextguard/contextguard`) in `~/.gemini/config/config.json`
+- Disable any legacy global `contextguard` sidecar entry in `config.json`
+- Remove legacy duplicate Windows Startup `.vbs` launchers
+
+> Restart Antigravity after install to launch the single plugin-native sidecar and see the live badge. Or run `/contextguard status` in any chat.
+
+---
+
 ## ✨ Features
 
 - **⚡ Real-Time CDP In-DOM Overlay**: Connects directly to Antigravity's internal Chrome DevTools Protocol (CDP) port. Automatically injects and updates a live `♡ ContextGuard: XX% ([ LEVEL ])` badge into your Antigravity window.
 - **🎯 Draggable & Position Persistent**: Freely drag the blackboard badge anywhere on your screen (including title bars, auxiliary panels, or margins with edge protection). Your preferred badge coordinates are remembered across sessions in `context_guard_pos.json`.
-- **🔄 Instant Tab-Switch Detection**: Hooks into `Page.navigatedWithinDocument` CDP events to detect Single-Page App (SPA) navigation instantly ($O(1)$ response time) when switching between chat sessions.
-- **📋 Non-Destructive Handoff Modal**: Click `[ handoff ]` right from the in-DOM badge to view and copy a structured continuation handoff directly without leaving your chat.
+- **🔄 Instant Tab-Switch Detection**: Hooks into `Page.navigatedWithinDocument` CDP events to detect Single-Page App (SPA) navigation instantly when switching between chat sessions.
+- **Expanded Model Info & Manual Refresh**: Click the badge to expand session metadata, the active `Model: <name> (limit: <source>)` row, and a `[ Refresh Telemetry ]` button. Run `/contextguard handoff` (or `node skills/contextguard/contextguard.js handoff`) for a structured continuation handoff summary.
 - **🎨 Dark Chalkboard Doodle Aesthetic**: Hand-crafted blackboard chalkboard visual style with chalk doodle typography and vibrant status badges.
 - **🛡️ 5-Tier Warning Thresholds**:
   - `[ OK ]` **NORMAL (0–60%)**: `#239B43` Green — Optimal context state.
@@ -24,11 +41,8 @@ ContextGuard tracks token usage across Antigravity sessions in real time, displa
   2. `transcript_full.jsonl` (Full untruncated transcript)
   3. `overview.txt` (Intermediate fallback)
   4. Encrypted binary archives (`.pb`) detected with clean `[ ENCRYPTED - Usage Unknown ]` state without NaN corruption.
-- **📊 Calibrated Token Density**: Calibrated at **2.70 Bytes/Token** for Gemini models, matching exact server-side token counts.
-- **🚀 Auto-Start Architecture (Triple-Tier Redundancy)**:
-  - **Tier 1: Antigravity Native Sidecar** (`sidecar.json`) — Managed and launched automatically whenever the Antigravity application opens.
-  - **Tier 2: Windows Startup Service** (`contextguard-autostart.vbs`) — Persistent background daemon on user login.
-  - **Tier 3: Agent Lifecycle Hooks** (`hooks.json`) — Fallback check on `PreInvocation` and `PostToolUse`.
+- **Dynamic Model Context Registry**: Auto-syncs model limits from OpenRouter and `models.dev` (with `ETag` caching and offline seed fallback), layered beneath Antigravity platform overrides (`models.overrides.json`) and persistent user overrides (`data/models.user.json`).
+- **Single-Owner Native Sidecar**: Runs as a single plugin-native Antigravity sidecar (`sidecars/contextguard/sidecar.json`) guarded by a PID lockfile and atomic JSON writes — no duplicate `node.exe` spawns or history races.
 
 ---
 
@@ -36,73 +50,72 @@ ContextGuard tracks token usage across Antigravity sessions in real time, displa
 
 ```text
 Context_guard/
+├── install.ps1                     # 1-line PowerShell installer (safe ff-only updates)
 ├── plugin.json                     # Antigravity plugin manifest
-├── hooks.json                      # PreInvocation & PostToolUse lifecycle hooks
+├── hooks.json                      # Empty legacy placeholder (sidecar is sole writer)
 ├── contextguard-panel.html         # Interactive HTML widget panel
-├── README.md                       # Documentation
+├── sidecars/
+│   └── contextguard/
+│       ├── sidecar.json            # Plugin-native Antigravity sidecar manifest
+│       └── entry.js                # Explicit entrypoint invoking ContextGuardCDPService
 └── skills/
     └── contextguard/
         ├── SKILL.md                # Antigravity skill specification
-        ├── engine.js               # Token calculation & multi-tier transcript resolver
-        ├── cdp-service.js          # Background CDP daemon & in-DOM badge injector
+        ├── atomic-fs.js            # Atomic temp+rename JSON writes & safe reads
+        ├── model-registry.js       # 6-tier dynamic model limit resolver & registry sync
+        ├── models.overrides.json   # Antigravity platform caps & legacy pins
+        ├── models.seed.json        # Bundled offline model-limit snapshot
+        ├── engine.js               # Token calculation, 4-state taxonomy & transcript resolver
+        ├── cdp-service.js          # Single-owner CDP daemon & in-DOM badge injector
         ├── doodle-ui.js            # Blackboard chalk doodle UI renderer
-        ├── contextguard.js         # CLI entry point
+        ├── contextguard.js         # CLI entry point (status/refresh/handoff/history/sync-models/set-model-limit)
         ├── handoff.js              # Session handoff generator
-        ├── history.js              # Historical session tracker
-        └── autostart.js            # Silent background daemon launcher
+        ├── history.js              # Historical session scanner
+        ├── session-watcher.js      # Latest transcript lookup helper
+        └── autostart.js            # Legacy manual launcher (not invoked by hooks)
 ```
 
 ---
 
-## 🚀 Getting Started
+## 🚀 Manual Installation
 
-### 1. Installation
+If you prefer manual setup over the 1-line installer:
 
-Clone into your workspace's `.agents/plugins/` directory:
+### 1. Clone
 
+Into your workspace:
 ```bash
 git clone https://github.com/abhijitsvsk/Context_guard.git .agents/plugins/contextguard
 ```
 
-Or install globally into your Antigravity configuration directory:
-
+Or globally:
 ```bash
 git clone https://github.com/abhijitsvsk/Context_guard.git ~/.gemini/config/plugins/contextguard
 ```
 
-### 2. Native Antigravity Sidecar (Automatic Launch)
+### 2. Enable the Plugin-Native Sidecar (Automatic Launch)
 
-To have ContextGuard start automatically every time Antigravity opens:
+This repo already ships the plugin-native sidecar at `sidecars/contextguard/sidecar.json` (with `entry.js` launching `skills/contextguard/cdp-service.js` directly — no file copying required).
 
-1. Create `~/.gemini/config/sidecars/contextguard/sidecar.json`:
+Enable it in `~/.gemini/config/config.json`:
 ```json
 {
-  "description": "ContextGuard real-time context window monitor and in-DOM telemetry daemon",
-  "command": "node",
-  "args": ["cdp-service.js"],
-  "restart_policy": "always",
-  "display_name": "ContextGuard"
-}
-```
-
-2. Copy the service scripts (`cdp-service.js`, `engine.js`, `handoff.js`, `doodle-ui.js`, `history.js`) into `~/.gemini/config/sidecars/contextguard/`.
-
-3. Enable the sidecar in `~/.gemini/config/config.json`:
-```json
-{
-  "sidecars": {
+  "plugins": {
     "contextguard": {
+      "enabled": true
+    }
+  },
+  "sidecars": {
+    "contextguard/contextguard": {
       "enabled": true
     }
   }
 }
 ```
 
-Antigravity will now automatically launch ContextGuard whenever the application opens and restart it if needed.
+Restart Antigravity and it will automatically launch the single `contextguard/contextguard` sidecar (disable any legacy global `"contextguard"` entry if you had one from an older install).
 
 ### 3. CLI Commands & Slash Commands
-
-You can run ContextGuard commands directly from the terminal or chat:
 
 ```bash
 # Display live chalk doodle telemetry card
@@ -117,8 +130,34 @@ node skills/contextguard/contextguard.js handoff
 # Display usage history across recent sessions
 node skills/contextguard/contextguard.js history
 
+# Sync model context-window registry from OpenRouter / models.dev
+node skills/contextguard/contextguard.js sync-models
+
+# Set a persistent custom override for a new or platform-capped model
+node skills/contextguard/contextguard.js set-model-limit gemini-helium-high 1048576
+
 # Reset local history database
 node skills/contextguard/contextguard.js reset
+```
+
+---
+
+## 🗑️ Uninstall
+
+```powershell
+# Remove plugin
+Remove-Item -Path "$env:USERPROFILE\.gemini\config\plugins\contextguard" -Recurse -Force
+
+# Remove sidecar
+Remove-Item -Path "$env:USERPROFILE\.gemini\config\sidecars\contextguard" -Recurse -Force
+
+# Remove startup script
+Remove-Item -Path "$env:APPDATA\Microsoft\Windows\Start Menu\Programs\Startup\contextguard-autostart.vbs" -Force
+
+# Kill running daemon (matches both Antigravity.exe sidecar and node.exe)
+Get-CimInstance Win32_Process |
+  Where-Object { $_.CommandLine -like '*cdp-service.js*' -or $_.CommandLine -like '*sidecars*contextguard*entry.js*' } |
+  ForEach-Object { Stop-Process -Id $_.ProcessId -Force }
 ```
 
 ---

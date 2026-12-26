@@ -146,41 +146,76 @@
     </div>
     <div class="status-badge" id="badgeLabel">[ OK ] NORMAL</div>
     <div class="meta-text" id="metaText">
-      Tokens: 0 / 1.04M (Estimated)<br>
+      Tokens: 0 / 1.00M (Estimated)<br>
       Remaining: 1,048,576 Tokens<br>
       Session: active_session<br>
       Advice: Optimal context usage.
     </div>
-    <div class="actions">
-      <button class="pill-btn" onclick="copyHandoff()">📋 handoff summary</button>
-    </div>
   </div>
 
   <script>
-    async function fetchTelemetry() {
-      try {
-        const res = await fetch('./data/context_guard_live.json?' + Date.now());
-        if (res.ok) {
-          const data = await res.json();
-          document.getElementById('pctLabel').innerText = data.percentageUsed + '%';
-          document.getElementById('pctLabel').style.color = data.hexColor;
-          document.getElementById('capsuleFill').style.width = data.percentageUsed + '%';
-          document.getElementById('capsuleFill').style.backgroundColor = data.hexColor;
-          document.getElementById('capsuleFill').style.boxShadow = '0 0 10px ' + data.hexColor;
-          document.getElementById('badgeLabel').innerText = data.badge + ' ' + data.level;
-          document.getElementById('badgeLabel').style.borderColor = data.hexColor;
-          document.getElementById('badgeLabel').style.color = data.hexColor;
-          document.getElementById('metaText').innerHTML = 
-            'Tokens: ' + data.tokensUsed.toLocaleString() + ' / 1.04M (' + data.precision + ')<br>' +
-            'Remaining: ' + data.remainingTokens.toLocaleString() + ' Tokens<br>' +
-            'Session: ' + data.conversationId + '<br>' +
-            'Advice: ' + data.advice;
-        }
-      } catch (e) {}
+    function formatLimit(tokens) {
+      if (tokens === null || tokens === undefined) return 'Unknown Limit';
+      const n = Number(tokens);
+      if (!Number.isFinite(n) || n <= 0) return 'Unknown Limit';
+      if (n >= 1048576) return (n / 1048576).toFixed(2) + 'M';
+      if (n >= 1000) {
+        if (n % 65536 === 0) return (n / 1024) + 'K';
+        return Math.round(n / 1000) + 'K';
+      }
+      return String(n);
     }
 
-    function copyHandoff() {
-      alert('Run /contextguard handoff in your chat to copy the continuation handoff summary!');
+    function setMetaLines(el, lines) {
+      el.textContent = '';
+      lines.forEach((line, idx) => {
+        if (idx > 0) el.appendChild(document.createElement('br'));
+        el.appendChild(document.createTextNode(line));
+      });
+    }
+
+    async function fetchTelemetry() {
+      try {
+        const ts = Date.now();
+        let res = await fetch('./skills/contextguard/data/context_guard_live.json?' + ts);
+        if (!res.ok) {
+          res = await fetch('./data/context_guard_live.json?' + ts);
+        }
+        if (res.ok) {
+          const data = await res.json();
+          const hexColor = /^#[0-9a-fA-F]{3,8}$/.test(data.hexColor || '') ? data.hexColor : '#239B43';
+          const hasPct = data.percentageUsed !== null && data.percentageUsed !== undefined;
+          const isEnc = Boolean(data.isEncrypted);
+          const isUnkLimit = Boolean(data.isUnknownLimit || data.level === 'UNKNOWN_LIMIT' || data.level === 'UNKNOWN');
+          const pctText = hasPct ? (data.percentageUsed + '%') : (isEnc ? 'ENCRYPTED' : (isUnkLimit ? 'UNKNOWN LIMIT' : 'NO DATA'));
+          const barWidth = hasPct ? Math.min(100, Math.max(0, Number(data.percentageUsed) || 0)) : 0;
+          const usedText = (data.tokensUsed !== null && data.tokensUsed !== undefined)
+            ? Number(data.tokensUsed).toLocaleString()
+            : (isEnc ? 'ENCRYPTED' : 'NO DATA');
+          const remText = (data.remainingTokens !== null && data.remainingTokens !== undefined)
+            ? Number(data.remainingTokens).toLocaleString() + ' Tokens'
+            : 'Unknown';
+          const maxText = formatLimit(data.maxContext);
+          const modelLabel = (data.modelName || 'unknown') + (data.modelLimitSource ? ' (limit: ' + data.modelLimitSource + ')' : '');
+
+          document.getElementById('pctLabel').innerText = pctText;
+          document.getElementById('pctLabel').style.color = hexColor;
+          document.getElementById('capsuleFill').style.width = barWidth + '%';
+          document.getElementById('capsuleFill').style.backgroundColor = hexColor;
+          document.getElementById('capsuleFill').style.boxShadow = '0 0 10px ' + hexColor;
+          document.getElementById('badgeLabel').innerText = (data.badge || '[ OK ]') + ' ' + (data.level || '');
+          document.getElementById('badgeLabel').style.borderColor = hexColor;
+          document.getElementById('badgeLabel').style.color = hexColor;
+
+          setMetaLines(document.getElementById('metaText'), [
+            'Tokens: ' + usedText + ' / ' + maxText + ' (' + (data.precision || 'unavailable') + ')',
+            'Remaining: ' + remText,
+            'Model: ' + modelLabel,
+            'Session: ' + (data.conversationId || 'active_session'),
+            'Advice: ' + (data.advice || '')
+          ]);
+        }
+      } catch (e) {}
     }
 
     setInterval(fetchTelemetry, 1000);

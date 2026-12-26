@@ -1,0 +1,26 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+      - name: Syntax check core JS modules
+        run: |
+          for f in skills/contextguard/*.js sidecars/contextguard/*.js tests/test_contextguard_unit.js; do
+            node --check "$f"
+          done
+      - name: Run unit tests
+        run: node tests/test_contextguard_unit.js

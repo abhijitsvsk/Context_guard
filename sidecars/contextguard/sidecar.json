@@ -1,0 +1,7 @@
+{
+  "display_name": "ContextGuard",
+  "description": "ContextGuard real-time context window monitor and in-DOM telemetry daemon (single plugin-native sidecar)",
+  "command": "node",
+  "args": ["entry.js"],
+  "restart_policy": "always"
+}

@@ -23,15 +23,17 @@ function generateTranscriptHandoff(transcriptPath, conversationId, workspacePath
             }
           }
 
-          // Tool calls for file edits
+          // Tool calls for file edits (legacy and current Antigravity tool names)
           if (entry.tool_calls && Array.isArray(entry.tool_calls)) {
             for (const tc of entry.tool_calls) {
-              if (['write_to_file', 'replace_file_content', 'multi_replace_file_content'].includes(tc.name)) {
-                const target = tc.args ? (tc.args.TargetFile || tc.args.targetFile || tc.args.path) : null;
+              if (['write_to_file', 'replace_file_content', 'multi_replace_file_content', 'write_file', 'edit_file'].includes(tc.name)) {
+                const args = tc.args || {};
+                const target = args.TargetFile || args.targetFile || args.Path || args.path || null;
                 if (target) modifiedFiles.add(target);
               }
               if (tc.name === 'invoke_subagent') {
-                const role = tc.args ? (tc.args.Role || tc.args.TypeName) : 'Subagent';
+                const args = tc.args || {};
+                const role = args.Role || args.role || args.TypeName || args.typeName || 'Subagent';
                 subagentsUsed.push(role);
               }
             }

@@ -9,22 +9,74 @@ function renderDoodleAsciiBar(pct) {
   return '█'.repeat(filled) + '░'.repeat(empty);
 }
 
+function formatTokenLimit(tokens) {
+  if (tokens === null || tokens === undefined) return 'Unknown Limit';
+  const n = Number(tokens);
+  if (!Number.isFinite(n) || n <= 0) return 'Unknown Limit';
+  if (n >= 1048576) {
+    return (n / 1048576).toFixed(2) + 'M';
+  }
+  if (n >= 1000) {
+    if (n % 65536 === 0) return (n / 1024) + 'K';
+    return Math.round(n / 1000) + 'K';
+  }
+  return String(n);
+}
+
+function formatTokenBreakdown(state) {
+  if (state.isEncrypted) {
+    return 'Encrypted / Unavailable';
+  }
+  if (state.tokensUsed === null || state.tokensUsed === undefined || state.level === 'NO_DATA') {
+    return 'No Data';
+  }
+  if (state.isEstimated) {
+    return `~${state.tokensUsed.toLocaleString()} Estimated Tokens`;
+  }
+  const input = state.inputTokens || 0;
+  const cached = state.cachedTokens || 0;
+  const output = state.outputTokens || 0;
+  if (input === 0 && cached === 0 && output === 0 && (state.tokensUsed || 0) > 0) {
+    return `~${state.tokensUsed.toLocaleString()} Estimated Tokens`;
+  }
+  const parts = [`${input.toLocaleString()} Prompt`];
+  if (cached > 0) parts.push(`${cached.toLocaleString()} Cached`);
+  if (output > 0) parts.push(`${output.toLocaleString()} Output`);
+  return parts.length === 1 ? `${input.toLocaleString()} Prompt Tokens` : parts.join(' + ');
+}
+
+function escapeHtml(str) {
+  return String(str === undefined || str === null ? '' : str)
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&#39;');
+}
+
 function generateDoodleMarkdown(state) {
-  const maxCtx = state.maxContext || 1048576;
-  const formattedMax = (maxCtx / 1024 / 1024).toFixed(2) + 'M';
+  const maxCtx = state.maxContext !== undefined ? state.maxContext : null;
+  const formattedMax = formatTokenLimit(maxCtx);
   const bar = (state.percentageUsed !== null && state.percentageUsed !== undefined)
     ? renderDoodleAsciiBar(state.percentageUsed)
     : '░'.repeat(20);
+  const approxPrefix = state.isEstimated ? '~' : '';
+  const isEnc = Boolean(state.isEncrypted);
+  const isUnkLimit = Boolean(state.isUnknownLimit || state.level === 'UNKNOWN_LIMIT' || state.level === 'UNKNOWN');
   const formattedUsed = (state.tokensUsed !== null && state.tokensUsed !== undefined)
-    ? state.tokensUsed.toLocaleString()
-    : (state.level === 'UNKNOWN' ? 'ENCRYPTED' : 'NO DATA');
+    ? `${approxPrefix}${state.tokensUsed.toLocaleString()}`
+    : (isEnc ? 'ENCRYPTED' : 'NO DATA');
   const formattedRem = (state.remainingTokens !== null && state.remainingTokens !== undefined)
-    ? `${state.remainingTokens.toLocaleString()} Tokens`
+    ? `${approxPrefix}${state.remainingTokens.toLocaleString()} Tokens`
     : 'Unknown';
   const pctStr = (state.percentageUsed !== null && state.percentageUsed !== undefined)
-    ? `${state.percentageUsed}%`
-    : (state.level === 'UNKNOWN' ? 'ENCRYPTED' : 'NO DATA');
+    ? `${approxPrefix}${state.percentageUsed}%`
+    : (isEnc ? 'ENCRYPTED' : (isUnkLimit ? 'UNKNOWN LIMIT' : 'NO DATA'));
   const updated = state.updatedAt || state.timestamp || new Date().toISOString();
+
+  const breakdownStr = formatTokenBreakdown(state);
+  const modelBase = state.modelName || 'unknown';
+  const modelStr = state.modelLimitSource ? `${modelBase} (limit: ${state.modelLimitSource})` : modelBase;
 
   return `# ContextGuard ~ Doodle Dark Telemetry
 
@@ -32,15 +84,17 @@ function generateDoodleMarkdown(state) {
 +-----------------------------------------------------------------------+
 |  [ContextGuard]  ~ Doodle Dark Mode ~             [ 🔄 Refresh ]       |
 +-----------------------------------------------------------------------+
-|  Context : [${bar}] ${pctStr} (${formattedUsed} / ${formattedMax})       |
+|  Context   : [${bar}] ${pctStr} (${formattedUsed} / ${formattedMax})       |
+|  Breakdown : ${breakdownStr}
+|  Model     : ${modelStr}
 +-----------------------------------------------------------------------+
-|  Status    : ${state.badge}                                       |
-|  Precision : ${state.precision}                                       |
-|  Remaining : ${formattedRem}                                   |
-|  Advice    : ${state.advice}                                           |
-|  Session ID: ${state.conversationId}                                  |
+|  Status    : ${state.badge}
+|  Precision : ${state.precision}
+|  Remaining : ${formattedRem}
+|  Advice    : ${state.advice}
+|  Session ID: ${state.conversationId}
 +-----------------------------------------------------------------------+
-|  Actions   : Run /contextguard refresh  |  Run /contextguard handoff |
+|  Actions   : Run /contextguard refresh                                |
 +-----------------------------------------------------------------------+
 \`\`\`
 
@@ -50,22 +104,30 @@ function generateDoodleMarkdown(state) {
 }
 
 function generateDoodleHtml(state) {
-  const maxCtx = state.maxContext || 1048576;
-  const formattedMax = (maxCtx / 1024 / 1024).toFixed(2) + 'M';
-  const bar = (state.percentageUsed !== null && state.percentageUsed !== undefined)
-    ? renderDoodleAsciiBar(state.percentageUsed)
-    : '░'.repeat(20);
+  const maxCtx = state.maxContext !== undefined ? state.maxContext : null;
+  const formattedMax = formatTokenLimit(maxCtx);
+  const approxPrefix = state.isEstimated ? '~' : '';
+  const isEnc = Boolean(state.isEncrypted);
+  const isUnkLimit = Boolean(state.isUnknownLimit || state.level === 'UNKNOWN_LIMIT' || state.level === 'UNKNOWN');
   const formattedUsed = (state.tokensUsed !== null && state.tokensUsed !== undefined)
-    ? state.tokensUsed.toLocaleString()
-    : (state.level === 'UNKNOWN' ? 'ENCRYPTED' : 'NO DATA');
+    ? `${approxPrefix}${state.tokensUsed.toLocaleString()}`
+    : (isEnc ? 'ENCRYPTED' : 'NO DATA');
   const formattedRem = (state.remainingTokens !== null && state.remainingTokens !== undefined)
-    ? `${state.remainingTokens.toLocaleString()} Tokens`
+    ? `${approxPrefix}${state.remainingTokens.toLocaleString()} Tokens`
     : 'Unknown';
   const pctStr = (state.percentageUsed !== null && state.percentageUsed !== undefined)
-    ? `${state.percentageUsed}%`
-    : (state.level === 'UNKNOWN' ? 'ENCRYPTED' : 'NO DATA');
-  const barWidth = (state.percentageUsed !== null && state.percentageUsed !== undefined) ? state.percentageUsed : 0;
+    ? `${approxPrefix}${state.percentageUsed}%`
+    : (isEnc ? 'ENCRYPTED' : (isUnkLimit ? 'UNKNOWN LIMIT' : 'NO DATA'));
+  const barWidth = (state.percentageUsed !== null && state.percentageUsed !== undefined)
+    ? Math.min(100, Math.max(0, state.percentageUsed))
+    : 0;
   const updated = state.updatedAt || state.timestamp || new Date().toISOString();
+  const hexColor = /^#[0-9a-fA-F]{3,8}$/.test(state.hexColor || '') ? state.hexColor : '#239B43';
+  const breakdownStr = formatTokenBreakdown(state);
+  const modelBase = state.modelName || 'unknown';
+  const modelStr = state.modelLimitSource ? `${modelBase} (${state.modelLimitSource})` : modelBase;
+  const convId = String(state.conversationId || 'active_session');
+  const shortConvId = convId.length > 18 ? convId.substring(0, 18) + '...' : convId;
 
   return `<!DOCTYPE html>
 <html lang="en">
@@ -105,8 +167,8 @@ function generateDoodleHtml(state) {
     }
     .refresh-btn {
       background: #111;
-      color: ${state.hexColor};
-      border: 1.5px dashed ${state.hexColor};
+      color: ${hexColor};
+      border: 1.5px dashed ${hexColor};
       padding: 6px 12px;
       border-radius: 6px;
       font-family: inherit;
@@ -116,7 +178,7 @@ function generateDoodleHtml(state) {
       transition: all 0.2s ease;
     }
     .refresh-btn:hover {
-      background: ${state.hexColor};
+      background: ${hexColor};
       color: #000;
     }
     .progress-container {
@@ -137,7 +199,7 @@ function generateDoodleHtml(state) {
       position: relative;
     }
     .bar-fill {
-      background: ${state.hexColor};
+      background: ${hexColor};
       height: 100%;
       width: ${barWidth}%;
       transition: width 0.4s ease;
@@ -145,8 +207,8 @@ function generateDoodleHtml(state) {
     .badge {
       display: inline-block;
       padding: 4px 10px;
-      border: 1.5px solid ${state.hexColor};
-      color: ${state.hexColor};
+      border: 1.5px solid ${hexColor};
+      color: ${hexColor};
       border-radius: 6px;
       font-weight: bold;
       font-size: 0.85rem;
@@ -178,7 +240,7 @@ function generateDoodleHtml(state) {
     }
     .advice-box {
       background: #121212;
-      border-left: 3px solid ${state.hexColor};
+      border-left: 3px solid ${hexColor};
       padding: 10px 14px;
       font-size: 0.82rem;
       color: #CCC;
@@ -203,7 +265,7 @@ function generateDoodleHtml(state) {
     <div class="progress-container">
       <div class="progress-label">
         <span>Context Usage</span>
-        <span style="color: ${state.hexColor}; font-weight: bold;">${pctStr}</span>
+        <span style="color: ${hexColor}; font-weight: bold;">${escapeHtml(pctStr)}</span>
       </div>
       <div class="bar-bg">
         <div class="bar-fill"></div>
@@ -211,34 +273,42 @@ function generateDoodleHtml(state) {
     </div>
 
     <div>
-      <span class="badge">${state.badge}</span>
+      <span class="badge">${escapeHtml(state.badge)}</span>
     </div>
 
     <div class="metrics-grid">
       <div class="metric-item">
         <div class="metric-title">TOKENS USED</div>
-        <div class="metric-value">${formattedUsed} / ${formattedMax}</div>
+        <div class="metric-value">${escapeHtml(formattedUsed)} / ${escapeHtml(formattedMax)}</div>
       </div>
       <div class="metric-item">
         <div class="metric-title">REMAINING TOKENS</div>
-        <div class="metric-value">${formattedRem}</div>
+        <div class="metric-value">${escapeHtml(formattedRem)}</div>
+      </div>
+      <div class="metric-item">
+        <div class="metric-title">BREAKDOWN</div>
+        <div class="metric-value" style="font-size:0.75rem;">${escapeHtml(breakdownStr)}</div>
+      </div>
+      <div class="metric-item">
+        <div class="metric-title">MODEL</div>
+        <div class="metric-value" style="font-size:0.75rem;">${escapeHtml(modelStr)}</div>
       </div>
       <div class="metric-item">
         <div class="metric-title">DATA PRECISION</div>
-        <div class="metric-value">${state.precision}</div>
+        <div class="metric-value">${escapeHtml(state.precision)}</div>
       </div>
       <div class="metric-item">
         <div class="metric-title">SESSION ID</div>
-        <div class="metric-value" style="font-size:0.7rem;">${state.conversationId.substring(0,18)}...</div>
+        <div class="metric-value" style="font-size:0.7rem;">${escapeHtml(shortConvId)}</div>
       </div>
     </div>
 
     <div class="advice-box">
-      <strong>Recommendation:</strong> ${state.advice}
+      <strong>Recommendation:</strong> ${escapeHtml(state.advice)}
     </div>
 
     <div class="footer">
-      Last Updated: ${new Date(updated).toLocaleTimeString()}
+      Last Updated: ${escapeHtml(new Date(updated).toLocaleTimeString())}
     </div>
   </div>
 </body>
@@ -262,6 +332,9 @@ function writeDoodleArtifacts(brainDir, state) {
 
 module.exports = {
   renderDoodleAsciiBar,
+  formatTokenLimit,
+  formatTokenBreakdown,
+  escapeHtml,
   generateDoodleMarkdown,
   generateDoodleHtml,
   writeDoodleArtifacts
